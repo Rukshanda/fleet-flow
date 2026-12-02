@@ -12,7 +12,8 @@
     "db:push": "drizzle-kit push",
     "db:studio": "drizzle-kit studio",
     "db:test": "tsx --env-file=.env.local scripts/test-db.ts",
-    "db:test-schema": "tsx --env-file=.env.local scripts/test-schema.ts"
+    "db:test-schema": "tsx --env-file=.env.local scripts/test-schema.ts",
+    "test:cancellation": "tsx --test tests/cancellation-policy.test.ts tests/refund-accounting.test.ts"
   },
   "dependencies": {
     "@better-auth/drizzle-adapter": "^1.7.25",

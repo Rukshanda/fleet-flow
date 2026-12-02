@@ -222,6 +222,7 @@ export async function POST(
           status: bookingStatus,
           agreedAmountCents: quote.quotedRateCents,
           currency: quote.currency,
+          pickupTimezone: quote.pickupTimezone,
           requestedPaymentTerms,
           paymentTerms,
           paymentTermsStatus,

@@ -1,10 +1,19 @@
 import { NextRequest, NextResponse } from "next/server";
 import { and, eq, ne, or } from "drizzle-orm";
+import { randomUUID } from "node:crypto";
 import Stripe from "stripe";
 
 import { db } from "@/db";
-import { bookings, payments, stripeEvents } from "@/db/schema";
+import {
+  bookings,
+  payments,
+  quotes,
+  refunds,
+  stripeEvents,
+} from "@/db/schema";
 import { stripe } from "@/lib/stripe";
+import { calculateCancellationRefund } from "@/lib/cancellation-policy";
+import { calculateRefundablePaymentBalances } from "@/lib/refund-accounting";
 
 const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
 
@@ -78,12 +87,20 @@ async function processSuccessfulCheckout(
   tx: Transaction,
   session: Stripe.Checkout.Session
 ) {
-  const payment = await findPayment(tx, {
-    paymentId: session.metadata?.payment_id,
-    sessionId: session.id,
-  });
+  // Read first without locking. We need the booking ID to establish
+  // the consistent booking -> payment lock order.
+  const [initialPayment] = await tx
+    .select()
+    .from(payments)
+    .where(
+      or(
+        eq(payments.id, session.metadata?.payment_id ?? ""),
+        eq(payments.checkoutSessionId, session.id)
+      )
+    )
+    .limit(1);
 
-  if (!payment) {
+  if (!initialPayment) {
     throw new Error(`Payment not found for session ${session.id}`);
   }
 
@@ -91,53 +108,69 @@ async function processSuccessfulCheckout(
 
   if (
     !bookingId ||
-    bookingId !== payment.bookingId ||
-    session.client_reference_id !== payment.bookingId
+    bookingId !== initialPayment.bookingId ||
+    session.client_reference_id !== initialPayment.bookingId
   ) {
     await markForReview(
       tx,
-      payment.id,
+      initialPayment.id,
       "Stripe session booking/payment reference mismatch."
     );
     return;
   }
 
   if (
-    session.amount_total !== payment.amountCents ||
-    session.currency?.toLowerCase() !== payment.currency.toLowerCase()
+    session.amount_total !== initialPayment.amountCents ||
+    session.currency?.toLowerCase() !==
+      initialPayment.currency.toLowerCase()
   ) {
     await markForReview(
       tx,
-      payment.id,
+      initialPayment.id,
       "Stripe payment amount or currency does not match the database."
     );
     return;
   }
 
+  // Always lock booking before payment.
   const [booking] = await tx
     .select()
     .from(bookings)
-    .where(eq(bookings.id, payment.bookingId))
+    .where(eq(bookings.id, bookingId))
     .limit(1)
     .for("update");
 
   if (!booking) {
-    await markForReview(tx, payment.id, "Associated booking was not found.");
+    await markForReview(
+      tx,
+      initialPayment.id,
+      "Associated booking was not found."
+    );
     return;
   }
 
-  // Never silently confirm a canceled booking or accept a second payment.
-const [anotherSuccessfulPayment] = await tx
-  .select({ id: payments.id })
-  .from(payments)
-  .where(
-    and(
-      eq(payments.bookingId, booking.id),
-      eq(payments.status, "succeeded"),
-      ne(payments.id, payment.id)
+  const [payment] = await tx
+    .select()
+    .from(payments)
+    .where(eq(payments.id, initialPayment.id))
+    .limit(1)
+    .for("update");
+
+  if (!payment) {
+    throw new Error(`Payment ${initialPayment.id} was not found.`);
+  }
+
+  const [anotherSuccessfulPayment] = await tx
+    .select({ id: payments.id })
+    .from(payments)
+    .where(
+      and(
+        eq(payments.bookingId, booking.id),
+        eq(payments.status, "succeeded"),
+        ne(payments.id, payment.id)
+      )
     )
-  )
-  .limit(1);
+    .limit(1);
 
   const paymentIntentId =
     typeof session.payment_intent === "string"
@@ -160,12 +193,121 @@ const [anotherSuccessfulPayment] = await tx
     .where(eq(payments.id, payment.id));
 
   if (booking.status !== "pending_payment") {
+    if (booking.status === "cancelled") {
+      await markForReview(
+        tx,
+        payment.id,
+        "Payment succeeded after booking cancellation."
+      );
+
+      const [quote] = await tx
+        .select()
+        .from(quotes)
+        .where(eq(quotes.id, booking.quoteId))
+        .limit(1);
+
+      if (!quote) {
+        await markForReview(
+          tx,
+          payment.id,
+          "Payment succeeded after cancellation, but the associated quote was not found."
+        );
+        return;
+      }
+
+      const idempotencyKey =
+        `late-cancellation-refund:${booking.id}:${payment.id}`;
+
+      const existingRefunds = await tx
+        .select()
+        .from(refunds)
+        .where(eq(refunds.paymentId, payment.id))
+        .for("update");
+
+      const existingLateRefund = existingRefunds.find(
+        (refund) => refund.idempotencyKey === idempotencyKey
+      );
+
+      if (!existingLateRefund) {
+        const refundableBalances =
+          calculateRefundablePaymentBalances(
+            [payment],
+            existingRefunds
+          );
+
+        const remainingCents =
+          refundableBalances[0]?.remainingCents ?? 0;
+
+        const calculation =
+          remainingCents === 0
+            ? {
+                requiresManualReview: false,
+                reviewReason: null,
+                refundPercentage: 0,
+                suggestedRefundCents: 0,
+                cancellationFeeCents: booking.cancellationFeeCents,
+              }
+            : calculateCancellationRefund({
+                pickupDate: quote.pickupDate,
+                pickupTimezone: booking.pickupTimezone,
+                totalPaidCents: remainingCents,
+                cancellationInitiatedBy:
+                  booking.cancelledByRole === "owner"
+                    ? "company"
+                    : "customer",
+                policySnapshot: booking.cancellationPolicySnapshot,
+              });
+
+        if (
+          calculation.suggestedRefundCents !== null &&
+          calculation.suggestedRefundCents > 0
+        ) {
+          await tx
+            .insert(refunds)
+            .values({
+              id: randomUUID(),
+              paymentId: payment.id,
+              amountCents: calculation.suggestedRefundCents,
+              currency: payment.currency,
+              status: "pending",
+              reason:
+                "Successful payment received after booking cancellation",
+              idempotencyKey,
+              approvalStatus:
+                booking.cancelledByRole === "owner"
+                  ? "not_required"
+                  : "pending_review",
+              createdByUserId: booking.cancelledByUserId,
+            })
+            .onConflictDoNothing();
+        }
+
+        await tx
+          .update(bookings)
+          .set({
+            cancellationFeeCents:
+              calculation.cancellationFeeCents ??
+              booking.cancellationFeeCents,
+            refundStatus: calculation.requiresManualReview
+              ? "pending_review"
+              : calculation.suggestedRefundCents &&
+                  calculation.suggestedRefundCents > 0
+                ? booking.cancelledByRole === "owner"
+                  ? "processing"
+                  : "pending_review"
+                : "none",
+            updatedAt: new Date(),
+          })
+          .where(eq(bookings.id, booking.id));
+      }
+
+      return;
+    }
+
     await markForReview(
       tx,
       payment.id,
-      booking.status === "cancelled"
-        ? "Payment succeeded after booking cancellation."
-        : "Payment succeeded while booking was not awaiting payment."
+      "Payment succeeded while booking was not awaiting payment."
     );
     return;
   }

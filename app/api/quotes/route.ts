@@ -33,6 +33,27 @@ const optionalDate = z.preprocess(
   z.coerce.date().optional()
 );
 
+const pickupTimezoneSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(100)
+  .refine(
+    (timezone) => {
+      try {
+        new Intl.DateTimeFormat("en-US", {
+          timeZone: timezone,
+        });
+
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    { message: "Invalid IANA timezone." }
+  )
+  .default("UTC");
+
 const quoteSchema = z.object({
   requestType: z.enum(["shipper_quote", "broker_load"]),
 
@@ -50,6 +71,7 @@ const quoteSchema = z.object({
   pickupPostalCode: optionalText(30),
   pickupCountry: z.string().trim().min(2).max(100),
   pickupDate: optionalDate,
+  pickupTimezone: pickupTimezoneSchema,
 
   deliveryAddress: z.string().trim().min(3).max(300),
   deliveryCity: z.string().trim().min(2).max(100),
@@ -235,6 +257,7 @@ export async function POST(request: Request) {
         pickupPostalCode: data.pickupPostalCode,
         pickupCountry: data.pickupCountry,
         pickupDate: data.pickupDate,
+        pickupTimezone: data.pickupTimezone,
 
         deliveryAddress: data.deliveryAddress,
         deliveryCity: data.deliveryCity,

@@ -25,6 +25,18 @@ export type CancellationPolicySnapshot = {
   ownerCancellationRefundPercentage: 100;
   requiresOwnerApproval: true;
 };
+
+export const DEFAULT_CANCELLATION_POLICY: CancellationPolicySnapshot = {
+  version: "2026-11-v1",
+  customerCancellationTiers: [
+    { minimumDaysBeforePickup: 14, refundPercentage: 100 },
+    { minimumDaysBeforePickup: 7, refundPercentage: 50 },
+    { minimumDaysBeforePickup: 0, refundPercentage: 0 },
+  ],
+  ownerCancellationRefundPercentage: 100,
+  requiresOwnerApproval: true,
+};
+
 import { sql } from "drizzle-orm";
 
 export const quotes = pgTable(
@@ -208,16 +220,7 @@ export const bookings = pgTable(
     cancellationPolicySnapshot: jsonb("cancellation_policy_snapshot")
       .$type<CancellationPolicySnapshot>()
       .notNull()
-      .default({
-        version: "2026-11-v1",
-        customerCancellationTiers: [
-          { minimumDaysBeforePickup: 14, refundPercentage: 100 },
-          { minimumDaysBeforePickup: 7, refundPercentage: 50 },
-          { minimumDaysBeforePickup: 0, refundPercentage: 0 },
-        ],
-        ownerCancellationRefundPercentage: 100,
-        requiresOwnerApproval: true,
-      }),
+      .default(DEFAULT_CANCELLATION_POLICY),
     pickupTimezone: text("pickup_timezone").notNull().default("UTC"),
 
     createdAt: timestamp("created_at").notNull().defaultNow(),
